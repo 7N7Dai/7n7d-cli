@@ -1,6 +1,17 @@
 name: Publish to npm
 
+# Release path (see README "Releasing"):
+#   1. Bump "version" in package.json on main (via a reviewed PR).
+#   2. Push a matching tag from main:  git tag v0.1.0 <main-sha> && git push origin v0.1.0
+#   3. This workflow verifies the tag, runs the full gate, publishes to npm with
+#      provenance and then creates the GitHub Release for the tag.
+# Publishing a GitHub Release by hand still works (release: published) and runs
+# the same checks. Publishing is idempotent: a version that is already on npm is
+# skipped instead of failing, so a tag push plus a hand-made Release cannot
+# double-publish.
 on:
+  push:
+    tags: ['v*.*.*']
   release:
     types: [published]
   workflow_dispatch:
@@ -11,15 +22,14 @@ on:
         default: 'true'
         type: boolean
 
-# Only runs that will actually publish (the same condition as the "Publish to npm"
-# step) share the npm-publish group, so two can't race to publish one version.
-# Every other run (dry runs, releases not targeting main) gets a per-run group,
-# so it never queues behind, or displaces, a pending publish.
+# Only runs that can publish share the npm-publish group, so two can't race to
+# publish one version. Dry runs get a per-run group, so they never queue behind,
+# or displace, a pending publish.
 concurrency:
-  group: ${{ ((github.event_name == 'release' && github.event.release.target_commitish == 'main') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && github.ref == 'refs/heads/main')) && 'npm-publish' || format('npm-no-publish-{0}', github.run_id) }}
+  group: ${{ (github.event_name != 'workflow_dispatch' || inputs.dry_run == false) && 'npm-publish' || format('npm-no-publish-{0}', github.run_id) }}
   cancel-in-progress: false
 
-# Deny by default; the publish job grants only what it needs.
+# Deny by default; each job grants only what it needs.
 permissions: {}
 
 jobs:
@@ -28,6 +38,9 @@ jobs:
     permissions:
       contents: read
       id-token: write # Required for npm provenance
+    outputs:
+      tag: ${{ steps.gate.outputs.tag }}
+      published: ${{ steps.publish.outputs.published }}
 
     steps:
       # The CLI depends on "@7n7d/sdk": "file:../7n7d-sdk". The SDK is
@@ -38,6 +51,61 @@ jobs:
         with:
           persist-credentials: false
           path: cli
+          # Full history so the gate can prove the release commit is on main.
+          fetch-depth: 0
+
+      - name: Release gate (tag, version, branch)
+        id: gate
+        working-directory: cli
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          case "$EVENT" in
+            push)    tag="$REF_NAME" ;;
+            release) tag="$RELEASE_TAG" ;;
+            *)       tag="" ;;
+          esac
+          publish=false
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            if [ "$DRY_RUN" = "false" ]; then
+              if [ "$REF" != "refs/heads/main" ]; then
+                echo "::error::A real publish via workflow_dispatch must run on main (got $REF)."
+                exit 1
+              fi
+              publish=true
+            fi
+          else
+            if [ "$tag" != "v$version" ]; then
+              echo "::error::Tag '$tag' does not match package.json version 'v$version'. Bump the version on main first."
+              exit 1
+            fi
+            git fetch --no-tags origin main
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::Tag '$tag' points at $GITHUB_SHA, which is not on main. Release only from main."
+              exit 1
+            fi
+            publish=true
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "release gate: event=$EVENT version=$version tag=${tag:-<none>} publish=$publish"
+
+      - name: Require NPM_TOKEN
+        if: ${{ steps.gate.outputs.publish == 'true' }}
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NPM_TOKEN" ]; then
+            echo "::error::Repository secret NPM_TOKEN is not set. Add an npm automation token with publish rights for the @7n7d scope, then re-run this workflow."
+            exit 1
+          fi
 
       - name: Checkout SDK (sibling)
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -82,13 +150,44 @@ jobs:
         run: npm run build
 
       - name: Publish to npm
+        id: publish
         working-directory: cli
-        if: ${{ (github.event_name == 'release' && github.event.release.target_commitish == 'main') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && github.ref == 'refs/heads/main') }}
-        run: npm publish --access public --provenance
+        if: ${{ steps.gate.outputs.publish == 'true' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ steps.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          name="$(node -p "require('./package.json').name")"
+          if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+            echo "$name@$VERSION is already on npm; skipping publish."
+          else
+            npm publish --access public --provenance
+          fi
+          echo "published=true" >> "$GITHUB_OUTPUT"
 
       - name: Dry run publish
         working-directory: cli
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true }}
         run: npm publish --access public --dry-run
+
+  github-release:
+    # A tag push creates the GitHub Release once npm has the version. A Release
+    # published by hand already exists, so this only runs for tag pushes.
+    needs: publish
+    if: ${{ github.event_name == 'push' && needs.publish.outputs.published == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.publish.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists."
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$TAG"
+          fi
