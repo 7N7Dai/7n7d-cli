@@ -26,7 +26,7 @@ on:
 # publish one version. Dry runs get a per-run group, so they never queue behind,
 # or displace, a pending publish.
 concurrency:
-  group: ${{ (github.event_name != 'workflow_dispatch' || inputs.dry_run == false) && 'npm-publish' || format('npm-no-publish-{0}', github.run_id) }}
+  group: ${{ (github.event_name != 'workflow_dispatch' || (inputs.dry_run == false && github.ref == 'refs/heads/main')) && 'npm-publish' || format('npm-no-publish-{0}', github.run_id) }}
   cancel-in-progress: false
 
 # Deny by default; each job grants only what it needs.
@@ -35,6 +35,10 @@ permissions: {}
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # NPM_TOKEN lives in this environment, not in repository secrets. Restrict the
+    # environment's deployment refs to main and v* tags (Settings > Environments),
+    # so a workflow file edited on a side branch never receives the token.
+    environment: npm-publish
     permissions:
       contents: read
       id-token: write # Required for npm provenance
@@ -85,9 +89,15 @@ jobs:
               echo "::error::Tag '$tag' does not match package.json version 'v$version'. Bump the version on main first."
               exit 1
             fi
-            git fetch --no-tags origin main
-            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-              echo "::error::Tag '$tag' points at $GITHUB_SHA, which is not on main. Release only from main."
+            sha="$(git rev-parse 'HEAD^{commit}')"
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+            git fetch --no-tags origin "+refs/tags/$tag:refs/tags/$tag"
+            if [ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$sha" ]; then
+              echo "::error::Tag '$tag' no longer points at the checked-out commit $sha (moved after the event?)."
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$sha" origin/main; then
+              echo "::error::Tag '$tag' points at $sha, which is not on main. Release only from main."
               exit 1
             fi
             publish=true
@@ -97,13 +107,13 @@ jobs:
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
           echo "release gate: event=$EVENT version=$version tag=${tag:-<none>} publish=$publish"
 
-      - name: Require NPM_TOKEN
+      - name: Require NPM_TOKEN (npm-publish environment secret)
         if: ${{ steps.gate.outputs.publish == 'true' }}
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if [ -z "$NPM_TOKEN" ]; then
-            echo "::error::Repository secret NPM_TOKEN is not set. Add an npm automation token with publish rights for the @7n7d scope, then re-run this workflow."
+            echo "::error::Secret NPM_TOKEN is not set. Add an npm automation token with publish rights for the @7n7d scope as a secret of the npm-publish environment, then re-run this workflow."
             exit 1
           fi
 
@@ -159,10 +169,23 @@ jobs:
         run: |
           set -euo pipefail
           name="$(node -p "require('./package.json').name")"
-          if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+          # `npm view pkg@missing-version` exits 0 with empty output, so compare
+          # the output instead of trusting the exit code.
+          on_npm() { [ "$(npm view "$name@$VERSION" version 2>/dev/null || true)" = "$VERSION" ]; }
+          # Prereleases (1.2.3-rc.1) go to the `next` dist-tag, never `latest`.
+          dist_tag=latest
+          case "$VERSION" in *-*) dist_tag=next ;; esac
+          if on_npm; then
             echo "$name@$VERSION is already on npm; skipping publish."
-          else
-            npm publish --access public --provenance
+          elif ! npm publish --access public --provenance --tag "$dist_tag"; then
+            # A parallel run (tag push + hand-made Release) may have won the race.
+            sleep 20
+            if on_npm; then
+              echo "$name@$VERSION was published by a concurrent run."
+            else
+              echo "::error::npm publish failed for $name@$VERSION."
+              exit 1
+            fi
           fi
           echo "published=true" >> "$GITHUB_OUTPUT"
 
